@@ -1,0 +1,133 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.Windows.Storage.Pickers;
+
+namespace WindowShelf;
+public sealed partial class Shell {
+    StackPanel FilesPage(){
+        var page=Stack(10);
+        Section(page,"jsonGuide","jsonHint");
+        Add(page,Flow(new[]{
+            Btn("jsonHelp",()=>Send(new Request{Action="help"})),
+            Btn("jsonFolder",()=>Send(new Request{Action="folder"}))
+        },190));
+        var location=Note(state.GuidePath);
+        location.IsTextSelectionEnabled=true;Add(page,location);
+        Add(page,Txt("settings.json",19,true));
+        Add(page,Note(T("jsonNote")));
+        Add(page,Flow(new[]{
+            Btn("jsonPatch",()=>FileAction("jsonPatch"),true),
+            Btn("jsonEdit",()=>FileAction("jsonEdit")),
+            Btn("jsonImport",()=>FileAction("jsonImport"))
+        },165));
+        Add(page,Btn("legacyExtras",()=>FileAction("legacyExtras")));
+        Add(page,Note(T("legacyFolder")));
+        Section(page,"jsonExportTitle","jsonExportNote");
+        Add(page,Flow(new[]{
+            Btn("jsonExport",()=>ExportCopy(false),true),
+            Btn("jsonDraft",()=>ExportCopy(true))
+        },190));
+        Add(page,Note(T("jsonDraftNote")));
+        return page;
+    }
+    async void ExportCopy(bool draft){
+        if(dialog||busy)return;
+        dialog=true;
+        try{
+            // A folder picker never creates or truncates the user's selected settings.json.
+            var picker=new FolderPicker(AppWindow.Id);
+            var folder=await picker.PickSingleFolderAsync();
+            if(folder==null)return;
+            if(string.IsNullOrWhiteSpace(folder.Path)||Path.TrimEndingDirectorySeparator(folder.Path)
+                .Equals(Path.TrimEndingDirectorySeparator(state.SettingsFolder),StringComparison.OrdinalIgnoreCase)){
+                Message(T("jsonDest"));return;
+            }
+            var path=await ConfigJson.ExportCopyAsync(folder.Path,baseline,cfg,draft,state.SettingsFolder,pendingProfile);
+            FileNotice(T(draft?"jsonDraftSaved":"jsonSaved")+" · "+path);
+        }catch(Exception ex){Message(ex.Message);}
+        finally{dialog=false;}
+    }
+    void FileNotice(string text){
+        ErrorBar.Severity=InfoBarSeverity.Informational;
+        ErrorBar.Message=text;ErrorBar.IsOpen=true;
+    }
+    async void FileAction(string action){
+        if(dialog||busy)return;
+        if(editor!=null||invalid.Count!=0){Message(T("jsonFix"));return;}
+        dialog=true;
+        try{
+            int revision=state.Revision;
+            string text=action=="jsonEdit"?ConfigJson.Export(cfg):"";
+            bool legacy=action=="legacyExtras",import=legacy||action=="jsonImport";
+            if(legacy){
+                var folder=await new FolderPicker(AppWindow.Id).PickSingleFolderAsync();
+                if(folder==null)return;
+                var extras=ConfigJson.Extras(folder.Path);
+                if(extras.Count==0){Message(T("legacyMissing"));return;}
+                text=extras.ToJsonString(ConfigJson.Format);
+            }else if(action=="jsonImport"){
+                var path=await Pick(".json");
+                if(path==null)return;
+                if(new FileInfo(path).Length>ConfigJson.Limit){Message(T("jsonLimit"));return;}
+                text=await File.ReadAllTextAsync(path,new System.Text.UTF8Encoding(false,true));
+            }
+            var input=new TextBox{Text=text,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,
+                FontFamily=new FontFamily("Consolas"),FontSize=14,IsSpellCheckEnabled=false,
+                IsTextPredictionEnabled=false,PlaceholderText="{\"ExpandedWidth\": 360}"};
+            NameOf(input,T(action));
+            input.Height=Math.Clamp(Root.ActualHeight-300,110,400);
+            ScrollViewer.SetVerticalScrollBarVisibility(input,ScrollBarVisibility.Auto);
+            var content=Stack(8);
+            var takeGroups=new CheckBox();var takeTasks=new CheckBox();
+            if(import){
+                // Keep the original bytes for file imports. The text editor is settings-only.
+                ConfigJson.StageFile(cfg,text,state.SettingsFolder,out _,out var profile);
+                if(profile?.GroupData!=null){
+                    int count=System.Text.Json.Nodes.JsonNode.Parse(profile.GroupData)["Rules"]["Custom"].AsArray().Count;
+                    takeGroups.Content=T("restoreGroups")+" ("+count+")";takeGroups.IsChecked=count>0||!legacy;
+                    Add(content,takeGroups);
+                }
+                if(profile?.TaskData!=null){
+                    int count=System.Text.Json.Nodes.JsonNode.Parse(profile.TaskData).AsArray().Count;
+                    takeTasks.Content=T("restoreTasks")+" ("+count+")";takeTasks.IsChecked=count>0||!legacy;
+                    Add(content,takeTasks);
+                }
+                if(profile!=null)Add(content,Note(T("replaceProfile")));
+                if(!legacy){
+                    input.IsReadOnly=true;input.Height=Math.Clamp(Root.ActualHeight-510,88,280);
+                    Add(content,input);
+                }
+            }else Add(content,input);
+            var warning=Note("");Add(content,warning);
+            var box=new ContentDialog{XamlRoot=Root.XamlRoot,Title=T(action),Content=content,
+                PrimaryButtonText=T("jsonStage"),CloseButtonText=T("localCancel")};
+            AppSettings next=null;
+            string[] fields=Array.Empty<string>();
+            Request pending=null;
+            box.PrimaryButtonClick+=(_,e)=>{
+                try{
+                    if(import){
+                        var obj=System.Text.Json.Nodes.JsonNode.Parse(text).AsObject();
+                        if(takeGroups.IsChecked!=true)obj.Remove("GroupData");
+                        if(takeTasks.IsChecked!=true)obj.Remove("LocalTasks");
+                        next=ConfigJson.StageFile(cfg,obj.ToJsonString(ConfigJson.Format),state.SettingsFolder,out fields,out pending);
+                    }else next=ConfigJson.Stage(cfg,input.Text,out fields);
+                }
+                catch(Exception ex){e.Cancel=true;warning.Text=T("jsonBad")+" · "+ex.Message;}
+            };
+            if(await box.ShowAsync()!=ContentDialogResult.Primary)return;
+            if(revision!=state.Revision||busy||editor!=null){Message(T("settingsConflict"));return;}
+            if(import)pendingProfile=pending;
+            if(fields.Length==0){Edit();FileNotice(T("jsonSame"));return;}
+            state.Data=next;ResetPages();Select(5);Edit();
+            FileNotice(T("jsonReview")+" · "+string.Join(", ",fields)+
+                (fields.Contains("TabbedStartPath")?"\n"+T("jsonPath"):""));
+        }catch(Exception ex){Message(ex.Message);}
+        finally{dialog=false;}
+    }
+}
